@@ -710,9 +710,28 @@ def refresh_cookie_sync(account: AccountConfig, cookie_dir: str, proxy_url: str 
     return _run_login_async(_run())
 
 
+async def _override_user_agent_without_client_hints(page, user_agent: str):
+    session = await page.context.new_cdp_session(page)
+    # userAgentMetadata 없이 지정하면 Sec-CH-UA를 보내지 않음
+    await session.send("Network.setUserAgentOverride", {"userAgent": user_agent})
+
+
+async def prepare_browser_page(page, user_agent: str):
+    from playwright_stealth import Stealth
+    await Stealth().apply_stealth_async(page)
+    await _override_user_agent_without_client_hints(page, user_agent)
+
+    async def on_page(new_page):  # "포인트 받기"로 새 탭이 열릴 때도 적용
+        try:
+            await _override_user_agent_without_client_hints(new_page, user_agent)
+        except Exception:
+            pass
+
+    page.context.on("page", on_page)
+
+
 async def refresh_cookie(account: AccountConfig, cookie_dir: str, proxy_url: str = "", log: Optional[Callable[[str], None]] = None):
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
 
     def emit(message: str):
         if log:
@@ -733,7 +752,7 @@ async def refresh_cookie(account: AccountConfig, cookie_dir: str, proxy_url: str
             has_touch=True,
         )
         page = await context.new_page()
-        await Stealth().apply_stealth_async(page)
+        await prepare_browser_page(page, IPHONE13_UA)
         try:
             login_ok, login_message = await password_login_on_page(page, account, emit)
             if not login_ok:
@@ -756,7 +775,6 @@ async def refresh_cookie_from_profile(
     allow_password_login: bool = True,
 ):
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
 
     def log(message: str):
         if emit:
@@ -786,7 +804,7 @@ async def refresh_cookie_from_profile(
         context = await playwright.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
         try:
             page = context.pages[0] if context.pages else await context.new_page()
-            await Stealth().apply_stealth_async(page)
+            await prepare_browser_page(page, IPHONE13_UA)
 
             storage = await context.storage_state()
             ok, message = check_storage_data_status(storage)
@@ -968,7 +986,6 @@ async def _wait_for_login_cookies(context, timeout_seconds: int = 5):
 
 async def open_login_screen(account: AccountConfig, cookie_dir: str, proxy_url: str = "", log: Optional[Callable[[str], None]] = None):
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
 
     def emit(message: str):
         if log:
@@ -1012,7 +1029,7 @@ async def open_login_screen(account: AccountConfig, cookie_dir: str, proxy_url: 
     persistent_kwargs.update(launch_kwargs)
     context = await playwright.chromium.launch_persistent_context(profile_dir, **persistent_kwargs)
     page = context.pages[0] if context.pages else await context.new_page()
-    await Stealth().apply_stealth_async(page)
+    await prepare_browser_page(page, IPHONE13_UA)
     try:
         storage = await context.storage_state()
         ok, cookie_message = check_storage_data_status(storage)
@@ -1316,7 +1333,7 @@ async def process_campaign2_link(page, link: str, session_db, user_id: str, emit
     block_div = block_divs[0] if block_divs else None
     if block_div is None:
         await campaign_page_diagnostic(page, user_id, "campaign2 result popup missing", emit)
-        return DetailResult(user_id=user_id, url=link, status="skipped", message="result popup not found")
+        return DetailResult(user_id=user_id, url=link, status="error", message="result popup not found")
 
     text = block_div.get_text(" ", strip=True)
     status = "visited"
@@ -1343,6 +1360,8 @@ async def process_campaign2_link(page, link: str, session_db, user_id: str, emit
             if campaign_url:
                 campaign_url.is_available = False
             status = "unavailable"
+        elif "잘못된 접근" in text:
+            status = "error"
     await asyncio.sleep(3)
     return DetailResult(user_id=user_id, url=link, status=status, point=0, message=message)
 
@@ -1373,7 +1392,13 @@ async def wait_for_campaign2_popup(page, timeout_ms: int = 12000):
             body_text = await page.locator("body").inner_text(timeout=1000)
         except Exception:
             body_text = ""
-        if "포인트 받기" in body_text or "1회만" in body_text or "적립돼요" in body_text:
+        if (
+            "포인트 받기" in body_text
+            or "1회만" in body_text
+            or "적립돼요" in body_text
+            or "잘못된 접근" in body_text
+            or "적립 기간이 아닙니다" in body_text
+        ):
             return
         await asyncio.sleep(0.5)
 
@@ -2147,7 +2172,7 @@ async def process_campaign_links(page, campaign_links, session_db, user_id: str,
                 detail.url = link
             else:
                 detail = await visit_campaign_url(page, link, session_db, user_id, emit, excluded_reward_sources)
-            if is_reward_url(link) and not should_revisit_url(link):
+            if detail.status != "error" and is_reward_url(link) and not should_revisit_url(link):
                 existing_visit = session_db.query(UrlVisit).filter_by(url=link, user_id=user_id).first()
                 if not existing_visit:
                     session_db.add(UrlVisit(url=link, user_id=user_id, visited_at=datetime.now()))
@@ -2208,7 +2233,6 @@ async def process_account(
     excluded_reward_sources: Optional[set[str]] = None,
 ) -> AccountResult:
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
 
     result = AccountResult(user_id=account.user_id)
     campaign_links, already_visited_count = await fetch_naver_campaign_urls(session_db, account.user_id, candidate_urls)
@@ -2239,7 +2263,7 @@ async def process_account(
             storage_state=storage_state,
         )
         page = await context.new_page()
-        await Stealth().apply_stealth_async(page)
+        await prepare_browser_page(page, IPHONE13_UA)
 
         login_ok, login_message = await naver_login(page, account, cookie_dir, emit)
         if login_ok:
@@ -2292,7 +2316,6 @@ async def process_account_manual_link(
     login_proxy_url: str = "",
 ) -> AccountResult:
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
 
     result = AccountResult(user_id=account.user_id)
     result.target_url_count = 1
@@ -2316,7 +2339,7 @@ async def process_account_manual_link(
             storage_state=storage_state,
         )
         page = await context.new_page()
-        await Stealth().apply_stealth_async(page)
+        await prepare_browser_page(page, IPHONE13_UA)
 
         login_ok, login_message = await naver_login(page, account, cookie_dir, emit)
         if login_ok:
@@ -2359,7 +2382,6 @@ def _looks_like_cloudflare(html: str) -> bool:
 
 async def fetch_with_playwright(url: str, proxy_url: str = "") -> str:
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
 
     async with async_playwright() as pw:
         launch_kwargs = {"headless": True}
@@ -2375,7 +2397,7 @@ async def fetch_with_playwright(url: str, proxy_url: str = "") -> str:
             has_touch=True,
         )
         page = await context.new_page()
-        await Stealth().apply_stealth_async(page)
+        await prepare_browser_page(page, IPHONE13_UA)
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
             try:
@@ -2625,7 +2647,6 @@ def extract_damoang_post_links(html: str, base_url: str) -> list[str]:
 
 async def process_damoang_url(url, soup, session, collected_urls, emit, proxy_url: str = ""):
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
 
     initial_count = len(collected_urls)
     launch_kwargs = {"headless": True}
@@ -2641,7 +2662,7 @@ async def process_damoang_url(url, soup, session, collected_urls, emit, proxy_ur
             viewport={"width": 1365, "height": 900},
         )
         page = await context.new_page()
-        await Stealth().apply_stealth_async(page)
+        await prepare_browser_page(page, DESKTOP_UA)
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
             try:
@@ -2697,7 +2718,6 @@ async def process_naverpay_point_main(
     login_proxy_url: str = "",
 ):
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
 
     url = NAVERPAY_MAIN_URL
     initial_count = len(collected_urls)
@@ -2720,7 +2740,7 @@ async def process_naverpay_point_main(
             storage_state=storage_state,
         )
         page = await context.new_page()
-        await Stealth().apply_stealth_async(page)
+        await prepare_browser_page(page, DESKTOP_UA)
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
             await page.wait_for_timeout(8000)
@@ -2762,7 +2782,6 @@ async def process_naverpay_mission_detail_source(
     source_resolutions: Optional[dict[str, tuple[str, str]]] = None,
 ):
     from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
 
     emit(f"naverpay mission detail started for {account.user_id}")
     storage_state = await ensure_cookie_storage_state(account, session_db, cookie_dir, login_proxy_url, emit)
@@ -2785,7 +2804,7 @@ async def process_naverpay_mission_detail_source(
             storage_state=storage_state,
         )
         page = await context.new_page()
-        await Stealth().apply_stealth_async(page)
+        await prepare_browser_page(page, DESKTOP_UA)
         try:
             emit(f"naverpay mission detail page loading for {account.user_id}")
             await page.goto(NAVERPAY_MISSION_DETAIL_URL, wait_until="domcontentloaded", timeout=30000)
